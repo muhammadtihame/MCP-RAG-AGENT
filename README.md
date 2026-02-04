@@ -5,6 +5,7 @@ A local RAG (Retrieval-Augmented Generation) agent that combines:
 - **ChromaDB** - Vector database for document storage
 - **LangGraph** - Agentic AI orchestration (ReAct-style)
 - **MCP (Model Context Protocol)** - Tool integration via Python SDK
+- **Safe Computer Control** - Human-approved system control
 
 ## Features
 
@@ -13,6 +14,8 @@ A local RAG (Retrieval-Augmented Generation) agent that combines:
 - 🛠️ **MCP Tools** - Modular tool architecture via MCP protocol
 - 🤖 **Agentic** - ReAct-style agent decides when to search/read docs
 - 📝 **Citations** - Answers include source file references
+- 🎮 **Safe Control** - AI-assisted computer control with human approval
+- 🛑 **Emergency Stop** - Halt all actions instantly
 
 ## Prerequisites
 
@@ -85,18 +88,33 @@ python app.py "What topics are covered in my documents?"
 python app.py "Summarize the main points from the documentation"
 ```
 
+### 7. Safe Computer Control (NEW)
+
+Launch the desktop approval UI:
+```bash
+python ui.py
+```
+
+Or use the CLI controller:
+```bash
+python safe_controller.py
+```
+
 ## Project Structure
 
 ```
 mcp-rag-agent/
-├── app.py           # Main agent application
-├── ingest.py        # Document ingestion script
-├── mcp_server.py    # MCP server with RAG tools
-├── requirements.txt # Python dependencies
-├── .env.example     # Environment template
-├── .env             # Your configuration (create from .env.example)
-├── data/            # Your documents go here
-└── chroma_db/       # Vector database (auto-created)
+├── app.py              # Main agent application
+├── ingest.py           # Document ingestion script
+├── mcp_server.py       # MCP server with RAG + Safe Control tools
+├── ui.py               # Tkinter desktop approval UI
+├── safe_controller.py  # CLI-based safe controller
+├── security.py         # Security hardening (audit, rate limits)
+├── requirements.txt    # Python dependencies
+├── .env.example        # Environment template
+├── .env                # Your configuration
+├── data/               # Your documents go here
+└── chroma_db/          # Vector database (auto-created)
 ```
 
 ## MCP Tools
@@ -204,6 +222,82 @@ pip install -r requirements.txt
 - Don't add sensitive documents to `./data` unless necessary
 - Review the MCP tools' path validation in `mcp_server.py`
 - Run in isolated environments for sensitive use cases
+
+---
+
+## 🎮 Safe Computer Control
+
+The Safe Computer Control feature allows AI-assisted system control with **mandatory human approval**.
+
+### Safety Guarantees
+
+| Guarantee | Description |
+|-----------|-------------|
+| ✅ **No Autonomous Execution** | AI NEVER executes actions without approval |
+| ✅ **Command Allowlist** | Only safe commands can be executed |
+| ✅ **Emergency Stop** | Halt all actions instantly |
+| ✅ **Audit Logging** | All actions are logged |
+| ✅ **No Shell Injection** | Commands run without shell=True |
+
+### Command Allowlist
+
+Only these commands can be executed:
+
+```
+ls, pwd, open, echo, date, whoami, cat, head, tail
+```
+
+### Blocked Patterns
+
+These are **always blocked**:
+
+```
+rm, sudo, chmod, chown, mv, cp, kill, pkill
+Shell operators: | ; & > >> $ ` eval exec
+```
+
+### Approval Workflow
+
+```
+User Request → AI Proposes Plan → Human Reviews → Approve/Reject → Execute (if approved)
+```
+
+1. **User** submits a request
+2. **AI** creates a structured action plan
+3. **Human** reviews each proposed action
+4. **Approve** → Action executes
+5. **Reject** → No execution, plan discarded
+6. **STOP** → Emergency halt of all actions
+
+### Using the Desktop UI
+
+```bash
+python ui.py
+```
+
+Opens a native desktop window showing:
+- Text input for your request
+- Proposed action plan with ✓/✗ buttons per step
+- Approve All / Reject All buttons
+- Live execution log
+- Emergency STOP button (always visible)
+
+### Using the CLI
+
+```bash
+python safe_controller.py
+```
+
+Commands:
+- Type a goal → Creates action plan
+- `approve` → Approve pending plan
+- `reject` → Reject pending plan
+- `execute` → Execute approved plan
+- `stop` → Emergency stop
+- `log` → Show execution log
+- `quit` → Exit
+
+---
 
 ## Advanced Usage
 

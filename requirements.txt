@@ -28,9 +28,12 @@ fastapi>=0.115.0
 uvicorn>=0.32.0
 pydantic>=2.0.0
 
+# Safe Control UI and Automation
+# Note: Tkinter is bundled with Python, no extra install needed for UI
+pyautogui>=0.9.54
+
 # Optional: Multi-modal support (uncomment as needed)
 # pypdf>=4.0.0          # PDF extraction
 # pytesseract>=0.3.10   # Image OCR
 # pillow>=10.0.0        # Image processing
 # openai-whisper>=20231117  # Audio transcription (large download)
-

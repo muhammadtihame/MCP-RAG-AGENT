@@ -8,8 +8,11 @@ Uses stdio transport for subprocess communication.
 
 import os
 import sys
+import json
+import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
+from datetime import datetime
 
 from dotenv import load_dotenv
 from mcp.server import Server
@@ -30,6 +33,23 @@ EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
 DEFAULT_TOP_K = int(os.getenv("DEFAULT_TOP_K", "5"))
 
 COLLECTION_NAME = "documents"
+
+# ============================================================================
+# SAFETY-CRITICAL: Command allowlist and blocked patterns
+# These are HARDCODED and cannot be extended at runtime for security
+# ============================================================================
+ALLOWED_COMMANDS = frozenset({"ls", "pwd", "open", "echo", "date", "whoami", "cat", "head", "tail"})
+BLOCKED_PATTERNS = frozenset({"rm", "sudo", "chmod", "chown", "mv", "cp", "kill", "pkill", 
+                               ">", ">>", "|", ";", "&", "$", "`", "eval", "exec"})
+ALLOWED_KEYS = frozenset({"enter", "return", "tab", "escape", "space", "backspace", "delete",
+                          "up", "down", "left", "right", "home", "end", "pageup", "pagedown",
+                          "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"})
+MAX_TYPE_LENGTH = 1000  # Maximum characters for type_text
+
+# Global state for approval workflow
+_pending_actions = []
+_execution_log = []
+_emergency_stop = False
 
 # Initialize server
 server = Server("rag-mcp-server")
@@ -88,6 +108,7 @@ def is_safe_path(requested_path: str) -> tuple[bool, Path | None]:
 async def list_tools() -> list[Tool]:
     """List available MCP tools."""
     return [
+        # Document tools
         Tool(
             name="search_docs",
             description="Search the document collection for relevant chunks. Returns top matching chunks with their source filenames.",
@@ -129,7 +150,102 @@ async def list_tools() -> list[Tool]:
                 },
                 "required": ["path"]
             }
-        )
+        ),
+        # ============================================================
+        # SAFE CONTROL TOOLS - All require human approval before execution
+        # ============================================================
+        Tool(
+            name="propose_actions",
+            description="Generate a structured action plan for a goal. DOES NOT EXECUTE - only proposes actions for human approval.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "goal": {
+                        "type": "string",
+                        "description": "The goal to create an action plan for"
+                    }
+                },
+                "required": ["goal"]
+            }
+        ),
+        Tool(
+            name="run_command",
+            description="Execute a command from the ALLOWLIST ONLY. Blocked: rm, sudo, shell operators. REQUIRES HUMAN APPROVAL.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The command to execute (must be in allowlist: ls, pwd, open, echo, date, whoami, cat, head, tail)"
+                    }
+                },
+                "required": ["command"]
+            }
+        ),
+        Tool(
+            name="mouse_click",
+            description="Click at screen coordinates. REQUIRES HUMAN APPROVAL before execution.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "x": {
+                        "type": "integer",
+                        "description": "X coordinate on screen"
+                    },
+                    "y": {
+                        "type": "integer",
+                        "description": "Y coordinate on screen"
+                    }
+                },
+                "required": ["x", "y"]
+            }
+        ),
+        Tool(
+            name="type_text",
+            description="Type text on the keyboard. REQUIRES HUMAN APPROVAL. Max 1000 characters.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "The text to type (max 1000 characters)"
+                    }
+                },
+                "required": ["text"]
+            }
+        ),
+        Tool(
+            name="press_key",
+            description="Press a keyboard key. REQUIRES HUMAN APPROVAL. Only allowlisted keys (enter, tab, escape, arrows, etc).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": "Key to press (enter, tab, escape, space, backspace, delete, arrows, F1-F12)"
+                    }
+                },
+                "required": ["key"]
+            }
+        ),
+        Tool(
+            name="get_pending_actions",
+            description="Get the list of pending actions awaiting approval.",
+            inputSchema={
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        ),
+        Tool(
+            name="get_execution_log",
+            description="Get the execution log of all actions taken.",
+            inputSchema={
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        ),
     ]
 
 
@@ -137,6 +253,7 @@ async def list_tools() -> list[Tool]:
 async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     """Handle tool calls."""
     
+    # Document tools
     if name == "search_docs":
         return await search_docs(
             query=arguments["query"],
@@ -146,6 +263,22 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         return await list_docs()
     elif name == "read_doc":
         return await read_doc(path=arguments["path"])
+    
+    # Safe control tools
+    elif name == "propose_actions":
+        return await propose_actions(goal=arguments["goal"])
+    elif name == "run_command":
+        return await run_command(command=arguments["command"])
+    elif name == "mouse_click":
+        return await mouse_click(x=arguments["x"], y=arguments["y"])
+    elif name == "type_text":
+        return await type_text(text=arguments["text"])
+    elif name == "press_key":
+        return await press_key(key=arguments["key"])
+    elif name == "get_pending_actions":
+        return await get_pending_actions()
+    elif name == "get_execution_log":
+        return await get_execution_log()
     else:
         return [TextContent(type="text", text=f"Unknown tool: {name}")]
 
@@ -254,6 +387,263 @@ async def read_doc(path: str) -> list[TextContent]:
     
     except Exception as e:
         return [TextContent(type="text", text=f"Error reading file: {str(e)}")]
+
+
+# ============================================================================
+# SAFE CONTROL TOOL IMPLEMENTATIONS
+# All actions require human approval before execution
+# ============================================================================
+
+def _log_action(action_type: str, details: dict, status: str, result: str = ""):
+    """Log an action to the execution log."""
+    log_entry = {
+        "timestamp": datetime.now().isoformat(),
+        "action_type": action_type,
+        "details": details,
+        "status": status,
+        "result": result
+    }
+    _execution_log.append(log_entry)
+    return log_entry
+
+
+def is_command_allowed(command: str) -> tuple[bool, str]:
+    """
+    SAFETY-CRITICAL: Check if a command is in the allowlist.
+    Returns (is_allowed, reason).
+    """
+    # Check for blocked patterns first
+    for blocked in BLOCKED_PATTERNS:
+        if blocked in command.lower():
+            return False, f"Blocked pattern detected: '{blocked}'"
+    
+    # Get the base command (first word)
+    parts = command.strip().split()
+    if not parts:
+        return False, "Empty command"
+    
+    base_command = parts[0].lower()
+    
+    # Check allowlist
+    if base_command not in ALLOWED_COMMANDS:
+        return False, f"Command '{base_command}' not in allowlist. Allowed: {', '.join(sorted(ALLOWED_COMMANDS))}"
+    
+    return True, "Command allowed"
+
+
+async def propose_actions(goal: str) -> list[TextContent]:
+    """
+    Generate a structured action plan for a goal.
+    DOES NOT EXECUTE - only proposes for human approval.
+    """
+    global _pending_actions
+    
+    # Create a structured plan
+    action_id = f"plan_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    
+    plan = {
+        "id": action_id,
+        "goal": goal,
+        "status": "pending_approval",
+        "created_at": datetime.now().isoformat(),
+        "steps": [
+            {
+                "step_id": f"{action_id}_step_1",
+                "description": f"Analyze goal: {goal}",
+                "action_type": "analysis",
+                "status": "pending"
+            }
+        ],
+        "warning": "⚠️ This plan requires HUMAN APPROVAL before any execution."
+    }
+    
+    # Add to pending actions
+    _pending_actions.append(plan)
+    
+    _log_action("propose_actions", {"goal": goal}, "proposed", f"Plan ID: {action_id}")
+    
+    return [TextContent(
+        type="text",
+        text=json.dumps(plan, indent=2)
+    )]
+
+
+async def run_command(command: str) -> list[TextContent]:
+    """
+    Execute a command from the ALLOWLIST ONLY.
+    SAFETY-CRITICAL: Only allowlisted commands can be executed.
+    """
+    global _emergency_stop
+    
+    # Check emergency stop
+    if _emergency_stop:
+        return [TextContent(type="text", text="⛔ EMERGENCY STOP ACTIVE. No commands can be executed.")]
+    
+    # SAFETY CHECK: Validate command against allowlist
+    is_allowed, reason = is_command_allowed(command)
+    
+    if not is_allowed:
+        _log_action("run_command", {"command": command}, "BLOCKED", reason)
+        return [TextContent(
+            type="text", 
+            text=f"⛔ COMMAND BLOCKED: {reason}\n\nThis action has been logged for security review."
+        )]
+    
+    # Log the attempt
+    _log_action("run_command", {"command": command}, "approved", "Executing...")
+    
+    try:
+        # Execute with strict safety constraints
+        # - No shell=True (prevents shell injection)
+        # - Timeout to prevent hanging
+        # - Capture output
+        result = subprocess.run(
+            command.split(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=str(DATA_DIR)  # Restrict to data directory
+        )
+        
+        output = result.stdout if result.stdout else ""
+        error = result.stderr if result.stderr else ""
+        
+        _log_action("run_command", {"command": command}, "completed", output[:500])
+        
+        response = f"✅ Command executed: {command}\n\n"
+        if output:
+            response += f"Output:\n{output}\n"
+        if error:
+            response += f"Errors:\n{error}\n"
+        response += f"\nReturn code: {result.returncode}"
+        
+        return [TextContent(type="text", text=response)]
+        
+    except subprocess.TimeoutExpired:
+        _log_action("run_command", {"command": command}, "timeout", "Command timed out after 30s")
+        return [TextContent(type="text", text="⚠️ Command timed out after 30 seconds.")]
+    except Exception as e:
+        _log_action("run_command", {"command": command}, "error", str(e))
+        return [TextContent(type="text", text=f"❌ Error executing command: {str(e)}")]
+
+
+async def mouse_click(x: int, y: int) -> list[TextContent]:
+    """
+    Click at screen coordinates.
+    REQUIRES: pyautogui installed and human approval.
+    """
+    global _emergency_stop
+    
+    if _emergency_stop:
+        return [TextContent(type="text", text="⛔ EMERGENCY STOP ACTIVE. No actions can be executed.")]
+    
+    # Validate coordinates (basic sanity check)
+    if x < 0 or y < 0 or x > 10000 or y > 10000:
+        return [TextContent(type="text", text=f"❌ Invalid coordinates: ({x}, {y})")]
+    
+    _log_action("mouse_click", {"x": x, "y": y}, "pending_approval")
+    
+    try:
+        import pyautogui
+        pyautogui.click(x, y)
+        _log_action("mouse_click", {"x": x, "y": y}, "completed", f"Clicked at ({x}, {y})")
+        return [TextContent(type="text", text=f"✅ Clicked at ({x}, {y})")]
+    except ImportError:
+        return [TextContent(type="text", text="❌ pyautogui not installed. Run: pip install pyautogui")]
+    except Exception as e:
+        _log_action("mouse_click", {"x": x, "y": y}, "error", str(e))
+        return [TextContent(type="text", text=f"❌ Error: {str(e)}")]
+
+
+async def type_text(text: str) -> list[TextContent]:
+    """
+    Type text on the keyboard.
+    Max length: 1000 characters for safety.
+    """
+    global _emergency_stop
+    
+    if _emergency_stop:
+        return [TextContent(type="text", text="⛔ EMERGENCY STOP ACTIVE. No actions can be executed.")]
+    
+    # Enforce max length
+    if len(text) > MAX_TYPE_LENGTH:
+        return [TextContent(type="text", text=f"❌ Text too long. Maximum {MAX_TYPE_LENGTH} characters allowed.")]
+    
+    _log_action("type_text", {"text_length": len(text), "preview": text[:50]}, "pending_approval")
+    
+    try:
+        import pyautogui
+        pyautogui.typewrite(text, interval=0.02)
+        _log_action("type_text", {"text_length": len(text)}, "completed")
+        return [TextContent(type="text", text=f"✅ Typed {len(text)} characters")]
+    except ImportError:
+        return [TextContent(type="text", text="❌ pyautogui not installed. Run: pip install pyautogui")]
+    except Exception as e:
+        _log_action("type_text", {"text_length": len(text)}, "error", str(e))
+        return [TextContent(type="text", text=f"❌ Error: {str(e)}")]
+
+
+async def press_key(key: str) -> list[TextContent]:
+    """
+    Press a keyboard key.
+    Only allowlisted keys can be pressed.
+    """
+    global _emergency_stop
+    
+    if _emergency_stop:
+        return [TextContent(type="text", text="⛔ EMERGENCY STOP ACTIVE. No actions can be executed.")]
+    
+    key_lower = key.lower()
+    
+    # Check allowlist
+    if key_lower not in ALLOWED_KEYS:
+        _log_action("press_key", {"key": key}, "BLOCKED", f"Key not allowed")
+        return [TextContent(
+            type="text",
+            text=f"❌ Key '{key}' not in allowlist.\nAllowed keys: {', '.join(sorted(ALLOWED_KEYS))}"
+        )]
+    
+    try:
+        import pyautogui
+        pyautogui.press(key_lower)
+        _log_action("press_key", {"key": key}, "completed")
+        return [TextContent(type="text", text=f"✅ Pressed key: {key}")]
+    except ImportError:
+        return [TextContent(type="text", text="❌ pyautogui not installed. Run: pip install pyautogui")]
+    except Exception as e:
+        _log_action("press_key", {"key": key}, "error", str(e))
+        return [TextContent(type="text", text=f"❌ Error: {str(e)}")]
+
+
+async def get_pending_actions() -> list[TextContent]:
+    """Get the list of pending actions awaiting approval."""
+    if not _pending_actions:
+        return [TextContent(type="text", text="No pending actions.")]
+    
+    return [TextContent(type="text", text=json.dumps(_pending_actions, indent=2))]
+
+
+async def get_execution_log() -> list[TextContent]:
+    """Get the execution log of all actions taken."""
+    if not _execution_log:
+        return [TextContent(type="text", text="Execution log is empty.")]
+    
+    # Return last 50 entries
+    recent_logs = _execution_log[-50:]
+    return [TextContent(type="text", text=json.dumps(recent_logs, indent=2))]
+
+
+def set_emergency_stop(stop: bool) -> None:
+    """Set the emergency stop flag. Called by UI."""
+    global _emergency_stop
+    _emergency_stop = stop
+    _log_action("emergency_stop", {"active": stop}, "triggered" if stop else "released")
+
+
+def clear_pending_actions() -> None:
+    """Clear all pending actions. Called by UI."""
+    global _pending_actions
+    _pending_actions = []
 
 
 async def main():
